@@ -90,6 +90,7 @@ tbody tr{cursor:pointer}tbody tr:hover{background:var(--panel)}
 .pk{display:grid;grid-template-columns:minmax(0,1fr) 100px;gap:8px}
 .hint{background:var(--panel);border-radius:10px;padding:10px 12px;font-weight:600}
 #toast{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--band);color:var(--bandInk);padding:10px 16px;border-radius:10px;display:none;z-index:10}
+.seg{display:flex;gap:6px;margin-bottom:10px}.seg button{flex:1}.seg button[aria-pressed=true]{background:var(--band);color:var(--bandInk);border-color:var(--band)}details summary{cursor:pointer;font-weight:600;color:var(--ink)}
 .srow{border-top:1px solid var(--line);padding:12px 0;display:grid;gap:6px}.srow.off{opacity:.5}.chk{display:flex;gap:8px;align-items:flex-start;color:var(--ink);font-weight:600}.chk input{width:22px;min-height:22px;margin-top:2px;flex:none}.pk3{display:grid;grid-template-columns:minmax(0,1fr) 80px minmax(0,1.3fr);gap:6px}#md a{color:var(--accInk,#c2410c)}
 .note{font-size:13px;color:var(--mute);margin-top:8px}
 @media(max-width:860px){
@@ -346,106 +347,219 @@ $('#bkIn').onclick=e=>{const b=e.target;let x;try{x=JSON.parse($('#bkTxt').value
  if(!x||typeof x.ingredients!=='object'||typeof x.recipes!=='object'||!x.ingredients||!x.recipes){toast('Dữ liệu dán vào không đúng');return}
  if(!b.dataset.ok){b.dataset.ok=1;b.textContent='Bấm lần nữa: dữ liệu hiện tại sẽ bị thay';return}
  delete b.dataset.ok;b.textContent='Khôi phục từ dữ liệu đã dán';clearTimeout(saveT);saveT=null;ed=null;S.ingredients=x.ingredients;S.recipes=x.recipes;saveLocal();render();$('#bkTxt').value='';toast('Đã khôi phục '+Object.keys(S.recipes).length+' công thức')};
-/* ---------- đọc hoá đơn bằng AI ---------- */
-const KEY='drinkcost-key';
-const getKey=()=>{try{return localStorage.getItem(KEY)||''}catch(e){return ''}};
-const setKey=k=>{try{k?localStorage.setItem(KEY,k):localStorage.removeItem(KEY)}catch(e){}};
-let AnthropicLib=null;
-async function sdk(){if(!AnthropicLib){AnthropicLib=(await import('./anthropic.mjs')).default}return AnthropicLib}
-let xlsxP=null;
-function xlsx(){if(!xlsxP)xlsxP=new Promise((ok,no)=>{const s=document.createElement('script');s.src='xlsx.full.min.js';s.onload=()=>ok(window.XLSX);s.onerror=()=>no(new Error('xlsx'));document.head.appendChild(s)});return xlsxP}
-const b64=buf=>{let s='';const a=new Uint8Array(buf);for(let i=0;i<a.length;i+=0x8000)s+=String.fromCharCode.apply(null,a.subarray(i,i+0x8000));return btoa(s)};
-function imgBlock(file){return new Promise((ok,no)=>{const u=URL.createObjectURL(file);const im=new Image();im.onload=()=>{const m=2000,r=Math.min(1,m/Math.max(im.naturalWidth,im.naturalHeight));const c=document.createElement('canvas');c.width=Math.round(im.naturalWidth*r);c.height=Math.round(im.naturalHeight*r);c.getContext('2d').drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);ok({type:'image',source:{type:'base64',media_type:'image/jpeg',data:c.toDataURL('image/jpeg',0.85).split(',')[1]}})};im.onerror=()=>{URL.revokeObjectURL(u);no(new Error('Không mở được ảnh '+file.name))};im.src=u})}
-async function fileBlocks(file){
- const n=file.name.toLowerCase();
- if(file.type==='application/pdf'||n.endsWith('.pdf'))return [{type:'document',source:{type:'base64',media_type:'application/pdf',data:b64(await file.arrayBuffer())}}];
- if(/\.(xlsx|xls|xlsm|csv|ods)$/.test(n)||/sheet|excel|csv/.test(file.type)){const X=await xlsx();const wb=X.read(await file.arrayBuffer(),{type:'array'});return wb.SheetNames.map(s=>({type:'text',text:`File bảng tính "${file.name}", trang "${s}" (dạng CSV):\n`+X.utils.sheet_to_csv(wb.Sheets[s],{blankrows:false})}))}
- if(file.type.startsWith('image/')||/\.(jpe?g|png|heic|heif|webp|gif)$/.test(n))return [await imgBlock(file)];
- throw new Error('Chưa đọc được loại file '+file.name);
+/* ---------- đọc hoá đơn ngay trên máy (không dùng AI) ---------- */
+const INV=(()=>{
+const na=s=>String(s==null?'':s).normalize('NFD').replace(/[̀-ͯ]/g,'').replace(/đ/g,'d').replace(/Đ/g,'D').toLowerCase();
+const UNITS={kg:['kg','kgs','ky','ki','kilo','kilogam','kilogram','can'],g:['g','gr','gam','gram','grs'],lang:['lang'],ml:['ml','cc','mililit'],l:['l','lit','litre','liter','lits']};
+const U2={};for(const k in UNITS)UNITS[k].forEach(w=>U2[w]=k);
+const unitOf=w=>U2[na(w).replace(/\.$/,'')]||'';
+const PACK='thung|ket|loc|bao|bich|tui|goi|hop|hu|hu|lo|lon|chai|binh|can|cay|khay|vi|cuon|qua|trai|cai|bo|banh|tep|phan|xap|bo|vien|mieng|hop giay|keo|tuyp|thanh|ong|chiec';
+const PACKS=new RegExp('^('+PACK+')$');
+const num=s=>{s=String(s).trim();if(/^\d{1,3}([.,]\d{3})+$/.test(s))return +s.replace(/[.,]/g,'');return +s.replace(',','.')};
+const size=(q,u)=>u==='lang'?{qty:q*100,unit:'g'}:{qty:q,unit:u};
+// tìm quy cách trong chữ: "thùng 12 hộp 1L", "24x330ml", "bao 25kg", "1,5 lít"
+const OUTER='thung|ket|loc|khay|bao|hop|bich|goi|tui|can|binh';
+function sizeOf(t){
+ const s=na(t);let m;
+ const U='(kg|kgs|ky|ki|kilo|gr|grs|gam|gram|g|lang|ml|cc|lit|lits|litre|liter|l)';
+ // thùng 12 hộp 1L / lốc 6 lon 330ml / thùng 24x330ml / thùng 330ml x 24
+ m=s.match(new RegExp('(?:'+OUTER+')\\s*(\\d+)\\s*(?:(?:'+PACK+')\\s*[x×*]?|[x×*])\\s*(\\d+(?:[.,]\\d+)?)\\s*'+U+'(?![a-z])'));
+ if(m)return {...size(+m[1]*num(m[2]),unitOf(m[3])),span:m[0]};
+ m=s.match(new RegExp('(?:'+OUTER+')\\s*(\\d+(?:[.,]\\d+)?)\\s*'+U+'(?![a-z])\\s*[x×*]\\s*(\\d+)(?![\\d.,]|\\s*(?:k|tr|d)\\b)'));
+ if(m)return {...size(num(m[1])*+m[3],unitOf(m[2])),span:m[0]};
+ m=s.match(new RegExp('(\\d+)\\s*[x×*]\\s*(\\d+(?:[.,]\\d+)?)\\s*'+U+'(?![a-z])'));
+ if(m)return {...size(+m[1]*num(m[2]),unitOf(m[3])),span:m[0]};
+ m=s.match(new RegExp('(\\d+(?:[.,]\\d+)?)\\s*'+U+'(?![a-z])'));
+ if(m)return {...size(num(m[1]),unitOf(m[2])),span:m[0],idx:m.index};
+ return null;
 }
-const SCHEMA={type:'object',additionalProperties:false,required:['supplier','invoice_date','items','warnings'],properties:{
- supplier:{type:'string',description:'Tên nhà cung cấp/cửa hàng nếu có, không có thì để trống'},
- invoice_date:{type:'string',description:'Ngày hoá đơn dạng dd/mm/yyyy nếu đọc được, không có thì để trống'},
- warnings:{type:'array',items:{type:'string'},description:'Ghi chú ngắn cho chủ quán: dòng đọc không chắc, dòng bỏ qua, cách đã chia VAT/chiết khấu'},
- items:{type:'array',items:{type:'object',additionalProperties:false,required:['original_text','name','pack_qty','pack_unit','pack_price','packs_bought','line_total','match_id','confidence','note'],properties:{
-  original_text:{type:'string',description:'Dòng gốc trên hoá đơn, chép lại ngắn gọn'},
-  name:{type:'string',description:'Tên nguyên liệu gọn, dễ hiểu, tiếng Việt có dấu'},
-  pack_qty:{type:'number',description:'Lượng trong MỘT đơn vị mua (1 gói/hộp/chai/thùng...), tính theo pack_unit'},
-  pack_unit:{type:'string',enum:['g','kg','ml','l','cái']},
-  pack_price:{type:'number',description:'Giá VND của MỘT đơn vị mua, đã trừ chiết khấu và cộng VAT nếu có'},
-  packs_bought:{type:'number',description:'Số đơn vị mua trên hoá đơn'},
-  line_total:{type:'number',description:'Thành tiền của dòng (VND)'},
-  match_id:{type:'string',description:'id nguyên liệu đã có trong kho nếu cùng loại, nếu là nguyên liệu mới thì để chuỗi rỗng'},
-  confidence:{type:'string',enum:['cao','trung bình','thấp']},
-  note:{type:'string',description:'Giải thích ngắn cách quy đổi, ví dụ: 1 thùng = 12 hộp x 1 l'}}}}}};
-const PROMPT=()=>`Bạn là kế toán của một quán đồ uống ở Việt Nam. Hãy đọc (các) hoá đơn nhập hàng đính kèm: có thể là ảnh chụp, hoá đơn viết tay, hoá đơn GTGT/VAT, phiếu giao hàng, PDF hoặc bảng Excel. Liệt kê từng nguyên liệu đã mua để lưu giá vào kho nguyên liệu.
+// đọc số tiền: 640k, 640.000, 1tr2, 1,5tr, 95.000đ
+function money(tok){
+ const s=na(tok).replace(/\s/g,'');let m;
+ if(m=s.match(/^(\d+)tr(\d+)?$/))return +m[1]*1e6+(m[2]?+(m[2]+'00000').slice(0,6):0);
+ if(m=s.match(/^(\d+(?:[.,]\d+)?)(tr|trieu)$/))return Math.round(+m[1].replace(',','.')*1e6);
+ if(m=s.match(/^(\d+(?:[.,]\d+)?)(k|ng|ngan|nghin)$/))return Math.round(+m[1].replace(',','.')*1e3);
+ if(m=s.match(/^(\d{1,3}(?:[.,]\d{3})+|\d+)(d|vnd|dong)?$/))return +m[1].replace(/[.,]/g,'');
+ return NaN;
+}
+const SKIP=/(^tong\b|\btong\s*[:=]|tong cong|tong tien|tong thanh toan|cong tien|thanh toan|tien hang|phi ship|ship|van chuyen|giao hang|chiet khau|giam gia|thue|vat|gtgt|con no|no cu|tien mat|chuyen khoan|khach da tra|da thanh toan|con lai|khach dua|tien tra lai|tra lai khach|tien thua|hoa don|so hd|ngay|dia chi|dien thoai|sdt|mst|ma so thue|nguoi mua|nguoi ban|ky ten|stk|ngan hang)/;
+const PKG=/((?<!dai )\bly (?:nhua|giay|pet|thuy tinh|\d)|ly nhua|ong hut|nap ly|tui nilon|tui xop|coc giay|hop giay dung|muong)/;
+// đọc một dòng chữ tự do: "Sữa tươi thùng 12 hộp 1L x2 = 640k"
+function parseLine(line){
+ let s=String(line).replace(/\s+/g,' ').trim();
+ if(!s||!/\d/.test(s)||!/[a-zA-ZÀ-ỹđĐ]{2}/.test(s))return null;
+ const a=na(s);
+ if(SKIP.test(a)&&!/\d+\s*(kg|g|ml|l)\b/.test(a))return {skip:s};
+ if(PKG.test(a))return {skip:s,pkg:true};
+ const flags=[];let rest=a;
+ const sz=sizeOf(a);if(sz)rest=rest.replace(sz.span,' ');
+ // giá theo đơn vị: 25k/kg
+ let per=null,m;
+ if(m=rest.match(/(\d[\d.,]*\s*(?:k|tr|d|vnd|dong|ng|ngan|nghin)?)\s*\/\s*(kg|ky|ki|g|gr|gam|lang|ml|l|lit)\b/)){per={price:money(m[1]),unit:unitOf(m[2])};rest=rest.replace(m[0],' ')}
+ // giá đơn vị sau x hoặc @: "x 45k", "@90k"
+ let atP=NaN;
+ if(m=rest.match(/[x×*@]\s*(\d+tr\d*|\d+(?:[.,]\d+)?\s*(?:k|tr|trieu|ngan|nghin)\b|\d{1,3}(?:[.,]\d{3})+\s*(?:d|vnd|dong)?\b|\d+\s*(?:d|vnd|dong)\b|\d{4,})/)){atP=money(m[1]);rest=rest.replace(m[0],' ')}
+ // tổng sau dấu =
+ let total=NaN;
+ if(m=rest.match(/=\s*(\d[\d.,]*\s*(?:k|tr|trieu|d|vnd|dong|ng|ngan|nghin)?\d*)/)){total=money(m[1]);rest=rest.replace(m[0],' ')}
+ // số lượng mua
+ let cnt=NaN,cntUnit='';
+ if(m=rest.match(/(?:sl|so luong)\s*[:.]?\s*(\d+(?:[.,]\d+)?)/)){cnt=num(m[1]);rest=rest.replace(m[0],' ')}
+ else if(m=rest.match(/[x×*]\s*(\d+(?:[.,]\d+)?)(?!\s*(?:k|tr|d\b|\d|[.,]\d))/)){cnt=num(m[1]);rest=rest.replace(m[0],' ')}
+ else if(m=rest.match(new RegExp('(?:^|\\s)(\\d+(?:[.,]\\d+)?)\\s*('+PACK+'|kg|ky|ki|lang|lit|l)(?![a-z])'))){cnt=num(m[1]);cntUnit=m[2];rest=rest.replace(m[0],' ')}
+ // còn lại: các số tiền
+ const prices=[];rest=rest.replace(/(\d+tr\d*|\d+(?:[.,]\d+)?\s*(?:k|tr|trieu|ngan|nghin)\b|\d{1,3}(?:[.,]\d{3})+\s*(?:d|vnd|dong)?\b|\d+\s*(?:d|vnd|dong)\b|\d{3,})/g,t=>{const v=money(t);if(v>0)prices.push({v,raw:t});return ' '});
+ // số nhỏ không có đơn vị (viết tay: 450 = 450.000)
+ if(!prices.length&&isNaN(total)&&!per){const mm=rest.match(/(?:^|\s)(\d{2,3})(?:\s|$)/);if(mm){prices.push({v:+mm[1]*1000,raw:mm[1]});rest=rest.replace(mm[0],' ');flags.push('hiểu '+mm[1]+' là '+(+mm[1]*1000).toLocaleString('vi-VN')+' đ')}}
+ prices.forEach(p=>{if(p.v<1000&&!/k|tr|d/.test(p.raw)){p.v*=1000;flags.push('hiểu '+p.raw.trim()+' là '+p.v.toLocaleString('vi-VN')+' đ')}});
+ let unitP=NaN;
+ if(per){unitP=per.price}
+ else if(atP>0){unitP=atP;if(prices.length&&isNaN(total))total=prices[0].v}
+ else if(!isNaN(total)&&prices.length){unitP=prices[0].v}
+ else if(prices.length>=2){const v=prices.map(p=>p.v).sort((x,y)=>x-y);unitP=v[0];total=v[v.length-1];if(isNaN(cnt)&&unitP>0)cnt=Math.round(total/unitP*100)/100}
+ else if(prices.length===1){if(!isNaN(cnt)&&cnt>1){total=prices[0].v;flags.push('hiểu '+nfmt(total)+' là thành tiền của '+cnt+' đơn vị')}else unitP=prices[0].v}
+ if(isNaN(cnt))cnt=1;
+ if(isNaN(unitP)&&!isNaN(total))unitP=total/cnt;
+ if(isNaN(total)&&!isNaN(unitP))total=unitP*cnt;
+ // tên
+ let name=line;const cut=nameCut(String(line));name=cut||'';
+ // quy cách
+ let packQty=1,packUnit='cái',conf='cao';
+ if(per&&per.unit){const z=size(1,per.unit);packQty=z.qty;packUnit=z.unit}
+ else if(sz&&!sz.mul){packQty=sz.qty;packUnit=sz.unit}
+  else if(cntUnit&&unitOf(cntUnit)){const z=size(1,unitOf(cntUnit));packQty=z.qty;packUnit=z.unit}
+ else {conf='thấp';flags.push('không thấy trọng lượng/thể tích, đang tính theo cái')}
+ if(!(unitP>0))return {skip:s};
+ return {original_text:s,name,pack_qty:+(+packQty).toFixed(3),pack_unit:packUnit,pack_price:Math.round(unitP),packs_bought:cnt,line_total:Math.round(total||0),confidence:flags.length&&conf==='cao'?'trung bình':conf,note:flags.join('; ')};
+}
+const nfmt=v=>Math.round(v).toLocaleString('vi-VN')+' đ';
+// lấy tên: bỏ số, đơn vị, quy cách, giá
+function nameCut(t){
+ let s=' '+t+' ';
+ s=s.replace(/=.*$/,' ');
+ s=s.replace(/\d[\d.,]*\s*(k|tr|triệu|đ|d|vnd|vnđ|đồng|nghìn|ngàn)?\s*\/\s*[a-zA-Zíý]+/gi,' ');
+ s=s.replace(/(SL|số lượng)\s*[:.]?\s*\d+[.,]?\d*/gi,' ');
+ s=s.replace(/\d+(?:[.,]\d+)?\s*(?:[x×*]\s*\d+(?:[.,]\d+)?)?\s*(kg|kgs|ký|kí|ky|ki|kilo|gr|gam|gram|g|lạng|ml|cc|lít|lit|l)(?![a-zA-ZÀ-ỹ])/gi,' ');
+ s=s.replace(/[x×*@]\s*\d[\d.,]*\s*(k|tr|đ|d)?/gi,' ');
+ s=s.replace(/\d+tr\d*|\d[\d.,]*\s*(k|tr|triệu|đ|vnd|vnđ|đồng|nghìn|ngàn)(?![a-zA-ZÀ-ỹ])/gi,' ');
+ s=s.replace(/\d[\d.,]*/g,' ');
+ s=s.replace(/(^|\s)(thùng|két|lốc|bao|bịch|túi|gói|hộp|hũ|hủ|lọ|lon|chai|bình|can|cây|khay|vỉ|cuộn|quả|trái|cái|bộ|x|×|=|:|-|–|\+|\/|\(|\)|,|\.)(?=\s|$)/gi,' ');
+ s=s.replace(/[()\[\]:;=@*×]/g,' ').replace(/\s+/g,' ').trim().replace(/^[-–.,\s]+|[-–.,\s]+$/g,'');
+ return s?s.charAt(0).toUpperCase()+s.slice(1):'';
+}
+// ---- bảng (Excel, CSV, PDF dạng bảng) ----
+const HEAD={
+ name:/^(ten|mat hang|hang hoa|dien giai|noi dung|san pham|nguyen lieu|vat tu|item|description|product)/,
+ unit:/^(dvt|don vi|dv|unit)\b/,
+ qty:/^(sl|so luong|sluong|so lg|kl|khoi luong|qty|quantity)\b/,
+ price:/^(don gia|dgia|dg|gia ban|gia nhap|gia le|gia|unit price|price)\b(?! tri)/,
+ total:/^(thanh tien|ttien|tt|tong tien|tong|tien hang|tien|amount|gia tri)\b/,
+ spec:/^(quy cach|qc|dong goi|size|dung tich|trong luong)\b/,
+ disc:/^(ck|chiet khau|giam gia|% ck|discount)\b/
+};
+const hcell=c=>na(c).replace(/\./g,'').replace(/[^a-z0-9% ]/g,' ').replace(/\s+/g,' ').trim();
+function findHeader(rows){
+ for(let i=0;i<Math.min(rows.length,40);i++){const map={};let hit=0;
+  rows[i].forEach((c,j)=>{const h=hcell(c);for(const k in HEAD)if(map[k]==null&&HEAD[k].test(h)){map[k]=j;hit++;break}});
+  if(map.name!=null&&hit>=2&&(map.price!=null||map.total!=null))return {i,map};}
+ return null;
+}
+const cellNum=c=>{if(typeof c==='number')return c;const v=money(String(c||'').replace(/\s/g,''));if(!isNaN(v))return v;const n=+String(c||'').replace(/\s/g,'').replace(',','.');return isNaN(n)?NaN:n};
+function fromTable(rows){
+ const h=findHeader(rows);if(!h)return null;const M=h.map,out=[],skips=[];
+ for(let r=h.i+1;r<rows.length;r++){const row=rows[r];const g=k=>M[k]==null?'':row[M[k]];
+  const name=String(g('name')||'').trim();if(!name)continue;
+  const a=na(name);if(SKIP.test(a)&&!/\d+\s*(kg|g|ml|l)\b/.test(a)){skips.push(name);continue}
+  if(PKG.test(a)){skips.push(name+' (bao bì)');continue}
+  let qty=cellNum(g('qty')),price=cellNum(g('price')),total=cellNum(g('total'));const disc=cellNum(g('disc'));
+  if(!(qty>0))qty=price>0&&total>0?Math.round(total/price*1000)/1000:1;
+  if(!(price>0)&&total>0)price=total/qty;
+  if(!(price>0))continue;
+  if(total>0&&Math.abs(price*qty-total)>Math.max(1,total*0.01)&&total<price*qty)price=total/qty; // đã trừ chiết khấu
+  else if(disc>0&&disc<100&&!(total>0))price=price*(1-disc/100);
+  const flags=[];let pq=1,pu='cái',conf='cao';
+  const uw=na(String(g('unit')||'')).trim(),uu=unitOf(uw);
+  const sz=sizeOf(name+' '+(g('spec')||''));
+  if(uu){const z=size(1,uu);pq=z.qty;pu=z.unit}
+  else if(sz){pq=sz.qty;pu=sz.unit;if(uw)flags.push('1 '+String(g('unit')).trim().toLowerCase()+' = '+sz.qty+' '+sz.unit)}
+  else {conf='thấp';flags.push('không thấy trọng lượng/thể tích, đang tính theo '+(uw||'cái'))}
+  out.push({original_text:[name,g('unit'),g('qty'),g('price'),g('total')].filter(x=>x!==''&&x!=null).join(' | '),name:nameCut(name)||name,pack_qty:+(+pq).toFixed(3),pack_unit:pu,pack_price:Math.round(price),packs_bought:qty,line_total:Math.round(total>0?total:price*qty),confidence:conf,note:flags.join('; ')});
+ }
+ return {items:out,skips};
+}
+function fromLines(lines){const out=[],skips=[];lines.forEach(l=>{const r=parseLine(l);if(!r)return;if(r.skip){if(/\d/.test(r.skip)&&r.skip.length<120)skips.push(r.skip+(r.pkg?' (bao bì)':''));return}out.push(r)});return {items:out,skips}}
+function fromRows(rows){rows=rows.map(r=>r.map(c=>c==null?'':c)).filter(r=>r.some(c=>String(c).trim()));return fromTable(rows)||fromLines(rows.map(r=>r.join(' ')))}
+// khớp với nguyên liệu đã có
+function match(name,ings){
+ const tk=x=>na(x).replace(/[^a-z0-9 ]/g,' ').split(/\s+/).filter(w=>w.length>1);
+ const A=new Set(tk(name));if(!A.size)return '';let best='',bs=0;
+ ings.forEach(([id,i])=>{const B=new Set(tk(i.name));if(!B.size)return;let c=0;A.forEach(w=>{if(B.has(w))c++});const s=c/Math.min(A.size,B.size)*(c/Math.max(A.size,B.size))**0.3;if(s>bs){bs=s;best=id}});
+ return bs>=0.75?best:'';
+}
+return {parseLine,fromRows,fromLines,match,sizeOf,money,na};
+})();
 
-Cách hiểu thuật ngữ thường gặp:
-- ĐVT/Đvt/ĐV = đơn vị tính; SL/Sl/S.lượng = số lượng; ĐG/Đơn giá = giá một đơn vị; TT/Thành tiền = SL x ĐG; CK/Chiết khấu/Giảm giá; VAT/Thuế GTGT/Tiền thuế; Tổng cộng/Tổng thanh toán; Quy cách/QC (ví dụ "Thùng 12 hộp x 1L", "Bao 25kg", "Lốc 6 chai 330ml").
-- Đơn vị mua: thùng, két, lốc, bao, bịch, túi, gói, hộp, hũ, hủ, lon, chai, can, can 5L, cây, khay, vỉ, kg, ký, lạng (100 g), gam, lít, ml, cc (= ml), quả/trái, cái.
-- Viết tay hay viết tắt: "k" hoặc "K" = nghìn đồng (50k = 50.000), "tr" = triệu, "đ"/"d"/"vnđ", dấu chấm hoặc phẩy ngăn nghìn, "x" là nhân, "@" là đơn giá, "ký" = kg, "lít"/"lit"/"L" = l. Đọc kỹ chữ viết tay, so sánh SL x ĐG với Thành tiền để kiểm tra số đọc được.
-
-Quy đổi cho từng dòng:
-- Một "đơn vị mua" là thứ được tính giá trên hoá đơn (1 thùng, 1 bao, 1 hộp...). pack_qty và pack_unit là lượng bên trong một đơn vị mua, quy về g/kg/ml/l/cái. Ví dụ: "Sữa tươi thùng 12 hộp 1L" -> pack_qty 12, pack_unit l, pack_price = giá 1 thùng. "Đường 2 bao 50kg" -> pack_qty 50, pack_unit kg, packs_bought 2. "Trứng 30 quả" -> pack_unit cái. "Chanh 3 ký" giá 25k/ký -> pack_qty 1, pack_unit kg, pack_price 25000, packs_bought 3.
-- Nếu không ghi trọng lượng/thể tích thì dùng hiểu biết thông thường về sản phẩm (ví dụ sữa đặc hộp thường 380 g) và ghi rõ trong note, đặt confidence "thấp".
-- Nếu hoá đơn có chiết khấu hoặc VAT chung cho cả hoá đơn, chia đều theo tỷ lệ tiền vào pack_price của từng dòng và nói trong warnings.
-- Chỉ lấy nguyên liệu làm đồ uống (cà phê, trà, sữa, đường, syrup, bột, topping, trái cây, đá...). Bỏ qua phí ship, tiền túi, dòng tổng cộng; liệt kê các dòng đã bỏ qua trong warnings. Ly, ống hút, nắp là bao bì: bỏ qua và ghi trong warnings.
-- So với kho nguyên liệu hiện có bên dưới: nếu một dòng là cùng loại nguyên liệu (kể cả tên viết khác) thì điền match_id là id đó, nếu không thì để trống.
-
-Kho nguyên liệu hiện có (id: tên, quy cách):
-${ingSorted().map(([id,i])=>`${id}: ${i.name} (${i.packQty} ${i.packUnit})`).join('\n')||'(chưa có)'}`;
-
-let scanRows=[];
+let xlsxP=null;
+function loadJs(src,g){return new Promise((ok,no)=>{if(window[g])return ok(window[g]);const s=document.createElement('script');s.src=src;s.onload=()=>ok(window[g]);s.onerror=()=>no(new Error('Không tải được thư viện, kiểm tra mạng'));document.head.appendChild(s)})}
+const xlsx=()=>xlsxP||(xlsxP=loadJs('xlsx.full.min.js','XLSX'));
+async function pdfRows(buf){
+ const lib=await loadJs('pdf.min.js','pdfjsLib');lib.GlobalWorkerOptions.workerSrc='pdf.worker.min.js';
+ const pdf=await lib.getDocument({data:new Uint8Array(buf)}).promise;const rows=[];let chars=0;
+ for(let p=1;p<=pdf.numPages;p++){const tc=await (await pdf.getPage(p)).getTextContent();
+  const its=tc.items.filter(i=>i.str&&i.str.trim()).map(i=>({s:i.str,x:i.transform[4],y:i.transform[5],w:i.width||0,h:Math.abs(i.transform[3])||8}));
+  its.sort((a,b)=>b.y-a.y||a.x-b.x);const lines=[];
+  its.forEach(i=>{chars+=i.s.trim().length;const L=lines.find(l=>Math.abs(l.y-i.y)<=Math.max(2,i.h*0.4));L?L.it.push(i):lines.push({y:i.y,it:[i]})});
+  lines.sort((a,b)=>b.y-a.y).forEach(l=>{l.it.sort((a,b)=>a.x-b.x);const cells=[];let cur=null,end=0;
+   l.it.forEach(i=>{if(cur&&i.x-end<i.h*0.5){cur.t+=(i.x-end>i.h*0.15?' ':'')+i.s}else{cur={t:i.s};cells.push(cur)}end=i.x+i.w});
+   rows.push(cells.map(c=>c.t.trim()))});
+ }
+ return {rows,chars};
+}
+async function readFiles(files){
+ let items=[],skips=[];
+ for(const f of files){const n=f.name.toLowerCase();const buf=await f.arrayBuffer();let r;
+  if(f.type==='application/pdf'||n.endsWith('.pdf')){const P=await pdfRows(buf);if(P.chars<15)throw new Error(`"${f.name}" là PDF dạng ảnh scan, không có chữ để đọc. Hãy dùng chọn chữ trong ảnh rồi dán vào ô Dán chữ.`);r=INV.fromRows(P.rows)}
+  else if(/\.(xlsx|xlsm|xls|csv|tsv|ods)$/.test(n)){const X=await xlsx();const wb=X.read(buf,{type:'array'});r={items:[],skips:[]};wb.SheetNames.forEach(s=>{const q=INV.fromRows(X.utils.sheet_to_json(wb.Sheets[s],{header:1,raw:true,defval:''}));r.items.push(...q.items);r.skips.push(...q.skips)})}
+  else if(/\.txt$/.test(n)||f.type.startsWith('text/'))r=INV.fromLines(new TextDecoder().decode(buf).split(/\r?\n/));
+  else if(f.type.startsWith('image/'))throw new Error('Ảnh chưa đọc trực tiếp được. Mở ảnh trong app Ảnh, bấm giữ vào chữ, chọn "Chọn tất cả", Sao chép, rồi dán vào ô Dán chữ.');
+  else throw new Error('Chưa đọc được loại file '+f.name);
+  items.push(...r.items);skips.push(...r.skips)}
+ return {items,skips};
+}
+let scanTab='paste',scanRows=[];
 function scanModal(){
- const k=getKey();
  $('#md').innerHTML=`<h3>Đọc hoá đơn</h3>
- ${k?'':`<div class="f hint">Để AI đọc hoá đơn, app cần một khoá API Claude của anh (chỉ lưu trên điện thoại này). Lấy khoá tại <a href="https://console.anthropic.com/settings/keys" target="_blank" rel="noopener">console.anthropic.com</a>: đăng nhập, nạp ít tiền, bấm "Create Key" rồi dán vào ô dưới.</div>
- <div class="f"><label for="sk">Khoá API Claude</label><input id="sk" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="sk-ant-..."></div>`}
- <div class="f"><label for="sf">Ảnh, PDF hoặc file Excel hoá đơn</label><input id="sf" type="file" multiple accept="image/*,application/pdf,.pdf,.xlsx,.xls,.csv"></div>
- <p class="small">Chụp rõ cả tờ hoá đơn, đủ sáng. Đọc được hoá đơn in, viết tay, PDF và Excel. Mỗi lần đọc tốn khoảng vài trăm đến vài nghìn đồng tiền API.</p>
- <div class="f small" id="sp"></div>
- <div class="acts">${k?'<button class="ghost" id="skc">Đổi khoá API</button>':''}<span class="sp"></span><button id="mc">Đóng</button><button class="pri" id="sgo">Đọc hoá đơn</button></div>`;
+ <div class="seg"><button id="tp" aria-pressed="${scanTab==='paste'}">Dán chữ</button><button id="tf" aria-pressed="${scanTab==='file'}">Excel / PDF</button></div>
+ <div ${scanTab==='paste'?'':'hidden'}>
+  <p class="small">Dán nội dung hoá đơn, tin nhắn Zalo hoặc chữ chép từ ảnh. Mỗi nguyên liệu một dòng, ví dụ: <b>Sữa tươi thùng 12 hộp 1L x2 = 640k</b>, <b>Chanh 3 ký 25k/kg</b>.</p>
+  <details class="small f"><summary>Hoá đơn viết tay hoặc ảnh chụp?</summary>Mở ảnh trong app Ảnh của iPhone, bấm giữ lên chữ trên hoá đơn (hoặc bấm nút chọn chữ ở góc ảnh), chọn "Chọn tất cả", bấm Sao chép rồi dán vào ô dưới. Viết tay khó đọc thì sửa lại vài chữ trước khi bấm Đọc.</details>
+  <textarea id="stx" rows="8" placeholder="Dán hoá đơn vào đây">${esc(scanModal.txt||'')}</textarea>
+ </div>
+ <div ${scanTab==='file'?'':'hidden'}>
+  <p class="small">Chọn file hoá đơn xuất từ phần mềm bán hàng: Excel (.xlsx, .xls), CSV hoặc PDF có chữ. App đọc các cột Tên hàng, ĐVT, SL, Đơn giá, Thành tiền.</p>
+  <input id="sf" type="file" multiple accept=".xlsx,.xls,.xlsm,.csv,.tsv,.txt,.pdf,application/pdf,text/csv">
+ </div>
+ <div class="f small" id="sp" style="margin-top:8px"></div>
+ <div class="acts"><span class="sp"></span><button id="mc">Đóng</button><button class="pri" id="sgo">Đọc hoá đơn</button></div>`;
  $('#ov').classList.add('on');
- $('#mc').onclick=closeMd;
- if($('#skc'))$('#skc').onclick=()=>{setKey('');scanModal()};
- $('#sgo').onclick=runScan;
+ $('#tp').onclick=()=>{scanModal.txt=($('#stx')||{}).value;scanTab='paste';scanModal()};$('#tf').onclick=()=>{scanModal.txt=($('#stx')||{}).value;scanTab='file';scanModal()};
+ $('#mc').onclick=closeMd;$('#sgo').onclick=runScan;
 }
 async function runScan(){
- const ki=$('#sk');if(ki){const v=ki.value.trim();if(!v){ki.focus();toast('Dán khoá API vào trước');return}setKey(v)}
- const files=[...($('#sf').files||[])];if(!files.length){toast('Chọn ảnh hoặc file hoá đơn');return}
- const sp=$('#sp'),go=$('#sgo');go.disabled=true;
- try{
-  sp.textContent='Đang chuẩn bị file…';
-  const blocks=[];for(const f of files)blocks.push(...await fileBlocks(f));
-  sp.textContent='AI đang đọc hoá đơn, thường mất 20 đến 60 giây…';
-  const Anthropic=await sdk();
-  const client=new Anthropic({apiKey:getKey(),dangerouslyAllowBrowser:true,maxRetries:2});
-  const msg=await client.beta.messages.create({model:'claude-opus-5-5',max_tokens:16000,betas:['server-side-fallback-2026-07-01'],fallbacks:'default',
-   output_config:{effort:'medium',format:{type:'json_schema',schema:SCHEMA}},
-   messages:[{role:'user',content:[...blocks,{type:'text',text:PROMPT()}]}]});
-  if(msg.stop_reason==='refusal')throw new Error('AI từ chối đọc file này.');
-  if(msg.stop_reason==='max_tokens')throw new Error('Hoá đơn quá dài, hãy chia ra đọc từng phần.');
-  const t=(msg.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('');
-  const out=JSON.parse(t);
-  if(!out||!Array.isArray(out.items))throw new Error('AI trả về không đúng dạng, thử lại.');
-  showScan(out);
- }catch(e){
-  go.disabled=false;
-  const A=AnthropicLib;let m=e&&e.message||'Lỗi không rõ';
-  if(A&&e instanceof A.AuthenticationError){m='Khoá API không đúng hoặc đã bị xoá.';setKey('')}
-  else if(A&&e instanceof A.PermissionDeniedError)m='Khoá API không có quyền dùng. Kiểm tra lại tài khoản Claude Console.';
-  else if(A&&e instanceof A.RateLimitError)m='Đang gửi quá nhanh hoặc hết hạn mức, thử lại sau ít phút.';
-  else if(A&&e instanceof A.BadRequestError)m=/credit|balance/i.test(e.message)?'Tài khoản API hết tiền, cần nạp thêm ở console.anthropic.com.':'File không hợp lệ: '+e.message;
-  else if(A&&e instanceof A.APIConnectionError)m='Không kết nối được, kiểm tra mạng rồi thử lại.';
-  else if(e instanceof SyntaxError)m='AI trả về không đúng dạng, thử lại.';
-  sp.innerHTML='<span class="warn">'+esc(m)+'</span>';
- }
+ const sp=$('#sp'),go=$('#sgo');go.disabled=true;sp.textContent='Đang đọc…';
+ try{let r;
+  if(scanTab==='paste'){const t=$('#stx').value;scanModal.txt=t;if(!t.trim())throw new Error('Dán nội dung hoá đơn vào ô trước');r=INV.fromLines(t.split(/\r?\n/))}
+  else{const f=[...($('#sf').files||[])];if(!f.length)throw new Error('Chọn file hoá đơn');r=await readFiles(f)}
+  if(!r.items.length)throw new Error('Không thấy dòng nguyên liệu nào có giá. Kiểm tra lại nội dung'+(r.skips.length?' (đã bỏ qua: '+r.skips.slice(0,3).join('; ')+')':'')+'.');
+  const ings=ingSorted();r.items.forEach(x=>x.match_id=INV.match(x.name,ings));
+  showScan({supplier:'',invoice_date:'',items:r.items,warnings:r.skips.length?['Đã bỏ qua: '+r.skips.slice(0,8).join('; ')+(r.skips.length>8?'…':'')]:[]});
+ }catch(e){go.disabled=false;sp.innerHTML='<span class="warn">'+esc(e.message||'Lỗi không rõ')+'</span>'}
 }
 function showScan(out){
  scanRows=out.items.map(x=>({...x,on:!!(x.name&&x.pack_qty>0&&x.pack_price>0),match:S.ingredients[x.match_id]?x.match_id:''}));
  const opt=sel=>'<option value="">+ Thêm nguyên liệu mới</option>'+ingSorted().map(([id,i])=>`<option value="${esc(id)}"${id===sel?' selected':''}>Cập nhật: ${esc(i.name)}</option>`).join('');
  $('#md').innerHTML=`<h3>Kết quả đọc hoá đơn</h3>
- <p class="small">${esc(out.supplier||'')}${out.supplier&&out.invoice_date?' · ':''}${esc(out.invoice_date||'')}. Kiểm tra và sửa lại nếu cần, bỏ tick dòng không muốn lưu.</p>
+ <p class="small">Đọc được ${out.items.length} dòng. Kiểm tra và sửa lại nếu cần, bỏ tick dòng không muốn lưu. Dòng ghi “cần kiểm tra” là app đoán.</p>
  ${(out.warnings||[]).length?`<div class="f hint" style="font-weight:400">${out.warnings.map(w=>'• '+esc(w)).join('<br>')}</div>`:''}
  <div id="srs">${scanRows.map((r,k)=>`<div class="srow" data-k="${k}">
   <label class="chk"><input type="checkbox" data-f="on"${r.on?' checked':''}> <span>${esc(r.original_text)}</span></label>
@@ -453,14 +567,14 @@ function showScan(out){
   <div class="pk3"><input data-f="pack_qty" inputmode="decimal" value="${esc(nf2.format(r.pack_qty||0))}" aria-label="Số lượng mỗi gói"><select data-f="pack_unit" aria-label="Đơn vị">${Object.keys(U).map(u=>`<option${u===r.pack_unit?' selected':''}>${u}</option>`).join('')}</select><input data-f="pack_price" inputmode="numeric" value="${r.pack_price?nf.format(Math.round(r.pack_price)):''}" aria-label="Giá mỗi gói"></div>
   <select data-f="match" aria-label="Lưu vào">${opt(r.match)}</select>
   <div class="small" data-u></div>
-  ${r.note?`<div class="small">${esc(r.note)}${r.confidence==='thấp'?' <span class="warn">(cần kiểm tra)</span>':''}</div>`:''}
+  ${r.note?`<div class="small">${esc(r.note)}${r.confidence!=='cao'?' <span class="warn">(cần kiểm tra)</span>':''}</div>`:''}
  </div>`).join('')||'<div class="empty">Không thấy nguyên liệu nào trên hoá đơn.</div>'}</div>
  <div class="acts"><button id="sback">Đọc hoá đơn khác</button><span class="sp"></span><button id="mc">Huỷ</button><button class="pri" id="ssave">Lưu</button></div>`;
  const upd=()=>{let n=0;document.querySelectorAll('#srs .srow').forEach(el=>{const r=scanRows[+el.dataset.k];if(r.on)n++;const t={packQty:r.pack_qty,packUnit:r.pack_unit,price:r.pack_price};el.querySelector('[data-u]').textContent=r.pack_qty&&r.pack_price?`Đơn giá ${upFmt(unitPrice(t))}/${baseU(t)}${r.match&&S.ingredients[r.match]?' (đang là '+upFmt(unitPrice(S.ingredients[r.match]))+')':''}`:'Thiếu số lượng hoặc giá';el.classList.toggle('off',!r.on)});$('#ssave').textContent=`Lưu ${n} nguyên liệu`;$('#ssave').disabled=!n};
  $('#srs').oninput=$('#srs').onchange=e=>{const t=e.target,f=t.dataset.f;if(!f)return;const r=scanRows[+t.closest('.srow').dataset.k];
   if(f==='on')r.on=t.checked;else if(f==='name')r.name=t.value;else if(f==='pack_qty')r.pack_qty=pDec(t.value);else if(f==='pack_price')r.pack_price=pInt(t.value);else if(f==='pack_unit')r.pack_unit=t.value;else if(f==='match')r.match=t.value;upd()};
  upd();
- $('#mc').onclick=closeMd;$('#sback').onclick=scanModal;
+ $('#mc').onclick=closeMd;$('#sback').onclick=()=>{scanModal.txt='';scanModal()};
  $('#ssave').onclick=()=>{
   const src=[out.supplier,out.invoice_date].filter(Boolean).join(' ');let n=0,bad=0;
   scanRows.forEach(r=>{if(!r.on)return;const name=(r.name||'').trim();if(!name||!(r.pack_qty>0)||!(r.pack_price>0)){bad++;return}
@@ -468,7 +582,7 @@ function showScan(out){
    const hist=(old&&old.hist||[]).slice();hist.push({price:t.price,qty:t.packQty,unit:t.packUnit,up:unitPrice(t),at:Date.now(),src:'Hoá đơn'+(src?' '+src:'')});
    put('ingredients',id,{name:old?old.name:name,...t,hist:hist.slice(-12),at:Date.now()});n++});
   if(bad){toast(bad+' dòng thiếu tên, số lượng hoặc giá nên chưa lưu');return}
-  closeMd();toast('Đã lưu giá '+n+' nguyên liệu từ hoá đơn');
+  closeMd();toast('Đã lưu giá '+n+' nguyên liệu từ hoá đơn');scanModal.txt='';
  };
 }
 $('#scan').onclick=scanModal;
